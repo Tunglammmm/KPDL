@@ -1,153 +1,143 @@
-from collections import defaultdict, namedtuple
-import utils 
-import sys
-import itertools 
+import pandas as pd
+from mlxtend.frequent_patterns import fpgrowth, association_rules
+import preprocessing
+import utils
+from collections import defaultdict, Counter
+import os
 
-# Khai báo các class và hàm phụ trước
-class FPTreeNode:
-    def __init__(self, item, count, parent):
-        self.item = item
-        self.count = count
-        self.parent = parent
-        self.children = {}
-        self.link = None
+# ==========================================================
+# 🔹 CHUYỂN DỮ LIỆU VỀ DẠNG ONE-HOT ENCODING
+# ==========================================================
+def to_onehot_dataframe(transactions):
+    """
+    Chuyển danh sách giao dịch (list of list) thành DataFrame one-hot
+    (kiểu bool để tránh cảnh báo DeprecationWarning)
+    """
+    all_items = sorted(set(item for trans in transactions for item in trans))
+    df_encoded = pd.DataFrame(False, index=range(len(transactions)), columns=all_items)
+    for i, trans in enumerate(transactions):
+        df_encoded.loc[i, trans] = True
+    return df_encoded
 
-    def increment(self, n=1):
-        self.count += n
 
-def build_fp_tree(transactions, min_support):
-    # first pass: count item frequency
-    freq = defaultdict(int)
-    for trans in transactions:
-        for item in trans:
-            freq[item] += 1
-    # remove infrequent
-    N = len(transactions)
-    freq = {k:v for k,v in freq.items() if v / N >= min_support}
-    if not freq:
-        return None, None
-    # order items by frequency desc for each transaction
-    header = {k: [v, None] for k,v in sorted(freq.items(), key=lambda x: (-x[1], x[0]))}
-    root = FPTreeNode(None, 1, None)
-    for trans in transactions:
-        ordered = [item for item in sorted(trans, key=lambda x: (-freq.get(x,0), x)) if item in freq]
-        current = root
-        for item in ordered:
-            if item in current.children:
-                current.children[item].increment(1)
-            else:
-                newnode = FPTreeNode(item, 1, current)
-                current.children[item] = newnode
-                # update header link
-                if header[item][1] is None:
-                    header[item][1] = newnode
-                else:
-                    node = header[item][1]
-                    while node.link is not None:
-                        node = node.link
-                    node.link = newnode
-            current = current.children[item]
-    return root, header
+# ==========================================================
+# 🔹 CHẠY FP-GROWTH NHANH
+# ==========================================================
+def run_fpgrowth_fast(transactions, min_support=0.04, min_confidence=0.7, output_path="results/results_fpgrowth_fast_vi.csv"):
+    """
+    Thực hiện FP-Growth bằng mlxtend (Cython-based)
+    """
+    print("🚀 Đang chạy FP-Growth nhanh (mlxtend)...")
 
-def ascend_tree(node):
-    path = []
-    while node and node.parent and node.parent.item is not None:
-        node = node.parent
-        path.append(node.item)
-    return path
+    # Chuyển sang dạng one-hot
+    df_onehot = to_onehot_dataframe(transactions)
 
-def find_prefix_paths(base_pat, header):
-    paths = []
-    node = header[base_pat][1]
-    while node is not None:
-        path = ascend_tree(node)
-        if path:
-            paths.append((path, node.count))
-        node = node.link
-    return paths
+    # Tìm các tập phổ biến
+    frequent_itemsets = fpgrowth(df_onehot, min_support=min_support, use_colnames=True)
 
-def mine_tree(header, min_support, prefix, freq_itemsets, N):
-    # header: dict item -> [count, node]
-    items = sorted(header.items(), key=lambda x: (x[1][0], x[0]))
-    for base_pat, (count, node) in items:
-        support = count / N
-        new_freq_set = prefix.copy()
-        new_freq_set.add(base_pat)
-        freq_itemsets[tuple(sorted(new_freq_set))] = support
-        # build conditional pattern base
-        conditional_patterns = find_prefix_paths(base_pat, header)
-        # build conditional transactions
-        cond_trans = []
-        for path, cnt in conditional_patterns:
-            # replicate path by count
-            for i in range(cnt):
-                cond_trans.append(path)
-        # build conditional tree
-        cond_root, cond_header = build_fp_tree(cond_trans, min_support) if cond_trans else (None, None)
-        if cond_header and cond_root:
-            mine_tree(cond_header, min_support, new_freq_set, freq_itemsets, N)
+    # Sinh luật kết hợp
+    rules = association_rules(frequent_itemsets, metric="confidence", min_threshold=min_confidence)
 
-def get_frequent_itemsets_fp(transactions, min_support=0.05):
-    N = len(transactions)
-    root, header = build_fp_tree(transactions, min_support)
-    if not header:
-        return {}
-    # set header counts appropriately
-    for k in header.keys():
-        # compute count sum via linked nodes
-        s = 0
-        node = header[k][1]
-        while node:
-            s += node.count
-            node = node.link
-        header[k][0] = s
-    freq_itemsets = {}
-    mine_tree(header, min_support, set(), freq_itemsets, N)
-    return freq_itemsets
+    # Tính Lift (nếu chưa có)
+    if 'lift' not in rules.columns:
+        rules['lift'] = rules['confidence'] / rules['consequent_support']
 
-def generate_rules_from_freq(freq_itemsets, transactions, min_confidence):
-    # similar to apriori generate_rules
-    support = freq_itemsets
-    rules = []
-    N = len(transactions)
-    for itemset in list(support.keys()):
-        if len(itemset) < 2:
-            continue
-        itemset_set = set(itemset)
-        subsets = []
-        for i in range(1, len(itemset)):
-            for comb in itertools.combinations(itemset, i):
-                subsets.append(set(comb))
-        for A in subsets:
-            B = itemset_set - A
-            A_t = tuple(sorted(A))
-            B_t = tuple(sorted(B))
-            sup_itemset = support.get(tuple(sorted(itemset)), 0)
-            sup_A = support.get(tuple(sorted(A_t)), 0)
-            if sup_A == 0:
-                continue
-            confidence = sup_itemset / sup_A
-            if confidence >= min_confidence:
-                sup_B = support.get(tuple(sorted(B_t)), 0)
-                lift = confidence / sup_B if sup_B>0 else 0
-                rules.append({
-                    'antecedents': list(sorted(A_t)),
-                    'consequents': list(sorted(B_t)),
-                    'support': round(sup_itemset, 4),
-                    'confidence': round(confidence, 4),
-                    'lift': round(lift, 4)
-                })
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    rules.to_csv(output_path, index=False, encoding='utf-8-sig')
+    print(f"✅ Đã tìm được {len(rules)} luật. Kết quả lưu tại: {output_path}")
+
+    # Hiển thị top 5 luật mạnh nhất
+    print("\n📋 Top 5 luật mạnh nhất (theo lift):")
+    top_rules = rules.sort_values(by="lift", ascending=False).head(5)
+    print(top_rules[["antecedents", "consequents", "support", "confidence", "lift"]])
+
     return rules
 
-def run_fpgrowth(transactions, min_support=0.05, min_confidence=0.7, output_path='results/results_fpgrowth.csv'):
-    # Hàm điều phối chính
-    freq_itemsets = get_frequent_itemsets_fp(transactions, min_support)
-    rules = generate_rules_from_freq(freq_itemsets, transactions, min_confidence)
-    utils.save_rules(rules, output_path)
-    print(f"FP-Growth: found {len(rules)} rules. Saved to {output_path}")
-    return rules
 
-if __name__ == '__main__':
-    import preprocessing
-    trans = preprocessing.preprocess_save()
-    run_fpgrowth(trans, min_support=0.05, min_confidence=0.7)
+# ==========================================================
+# 🔹 BƯỚC 6: NHÓM CỤM TỪ THÀNH CHỦ ĐỀ TIỀM ẨN
+# ==========================================================
+def group_topics_from_rules(csv_path, lift_threshold=5.0):
+    """
+    Gom các từ xuất hiện cùng nhau trong các luật có Lift > ngưỡng
+    => tạo thành các chủ đề tiềm ẩn (topics)
+    """
+    print("\n📘 Đang nhóm các cụm từ thành chủ đề tiềm ẩn...")
+
+    rules = pd.read_csv(csv_path)
+    strong_rules = rules[rules['lift'] > lift_threshold]
+    print(f"✅ Giữ lại {len(strong_rules)} luật có Lift > {lift_threshold}")
+
+    # Tạo graph liên kết từ trong luật
+    from collections import defaultdict
+    topic_graph = defaultdict(set)
+
+    for _, row in strong_rules.iterrows():
+        A = [x.strip() for x in str(row['antecedents']).replace("frozenset({", "").replace("})", "").replace("{", "").replace("}", "").replace("'", "").split(",") if x.strip()]
+        B = [x.strip() for x in str(row['consequents']).replace("frozenset({", "").replace("})", "").replace("{", "").replace("}", "").replace("'", "").split(",") if x.strip()]
+        merged = set(A + B)
+        for word in merged:
+            topic_graph[word].update(merged)
+
+    # Gom nhóm từ liên thông
+    topics, visited = [], set()
+    for word in topic_graph:
+        if word not in visited:
+            stack, group = [word], set()
+            while stack:
+                w = stack.pop()
+                if w not in visited:
+                    visited.add(w)
+                    group.add(w)
+                    stack.extend(topic_graph[w] - visited)
+            topics.append(group)
+
+    # Làm sạch dữ liệu trước khi in/lưu
+    cleaned_topics = []
+    for t in topics:
+        clean_words = []
+        for w in t:
+            w = str(w).replace("frozenset({", "").replace("frozenset", "").replace("{", "").replace("}", "").replace("'", "").strip()
+            if w:
+                clean_words.extend(w.split(","))
+        clean_words = [cw.strip() for cw in clean_words if cw.strip()]
+        cleaned_topics.append(sorted(set(clean_words)))
+
+    # In ra console
+    print("\n===== 📚 CÁC CHỦ ĐỀ TIỀM ẨN =====")
+    for i, t in enumerate(cleaned_topics, 1):
+        print(f"Chủ đề {i}: {', '.join(t)}")
+
+    # Lưu ra file CSV
+    topic_data = [", ".join(t) for t in cleaned_topics if len(t) > 0]
+    os.makedirs("results", exist_ok=True)
+    pd.DataFrame({'topic_words': topic_data}).to_csv("results/topics_detected.csv", index=False, encoding='utf-8-sig')
+    print("\n✅ Đã lưu các chủ đề vào: results/topics_detected.csv")
+
+
+# ==========================================================
+# 🔹 CHẠY TRỰC TIẾP
+# ==========================================================
+if __name__ == "__main__":
+    # 1️⃣ Tiền xử lý dữ liệu
+    df = preprocessing.load_dataset("data/news_dataset.csv")
+    transactions = preprocessing.to_transactions(df)
+
+    # 2️⃣ Lọc từ hiếm để tăng tốc
+    def filter_rare_words(transactions, min_freq=3):
+        counter = Counter()
+        for t in transactions:
+            counter.update(t)
+        return [[w for w in t if counter[w] >= min_freq] for t in transactions]
+
+    transactions = filter_rare_words(transactions, min_freq=3)
+
+    # 3️⃣ Giới hạn dữ liệu test nhanh
+    transactions = transactions[:2000]
+
+    # 4️⃣ Chạy FP-Growth
+    output_path = "results/results_fpgrowth_fast_vi.csv"
+    run_fpgrowth_fast(transactions, min_support=0.035, min_confidence=0.7, output_path=output_path)
+
+    # 5️⃣ Nhóm cụm từ thành chủ đề tiềm ẩn
+    group_topics_from_rules(output_path, lift_threshold=5.0)
