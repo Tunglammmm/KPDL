@@ -51,6 +51,11 @@ def run_apriori_fast(transactions, min_support=0.035, min_confidence=0.7, output
     print("\n📋 Top 5 luật mạnh nhất (theo lift):")
     top_rules = rules.sort_values(by="lift", ascending=False).head(5)
     print(top_rules[["antecedents", "consequents", "support", "confidence", "lift"]])
+    
+    # 🔹 Vẽ biểu đồ
+    utils.plot_top_rules(rules, metric="lift", top_n=10, title="Top 10 luật mạnh nhất (Apriori)", output_path="results/plots/apriori_top10.png")
+    utils.plot_lift_distribution(rules, output_path="results/plots/apriori_lift_dist.png")
+
 
     return rules
 
@@ -123,6 +128,7 @@ if __name__ == "__main__":
     # 4️⃣ Chạy Apriori
     output_path = "results/results_apriori_vi.csv"
     run_apriori_fast(transactions, min_support=0.035, min_confidence=0.7, output_path=output_path)
+    
 
     # 5️⃣ Nhóm cụm từ thành chủ đề tiềm ẩn
     group_topics_from_rules(output_path, lift_threshold=5.0)
