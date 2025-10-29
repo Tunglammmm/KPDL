@@ -26,3 +26,4 @@ Project demo khai phá luật kết hợp (Apriori & FP-Growth) trên dữ liệ
 - results/results_fpgrowth.csv
 
 (Các dòng kết quả có dạng: antecedents -> consequents, support, confidence, lift)
+"# KPDL" 
